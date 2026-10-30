@@ -1,0 +1,19 @@
+[Unit]
+Description=grksite
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=video gpio i2c
+WorkingDirectory=/home/pi/grksite/backend
+Environment=NODE_ENV=production
+Environment=PORT=3001
+Environment=HOST=127.0.0.1
+Environment=NODE_OPTIONS=--max-old-space-size=256
+ExecStart=/usr/local/bin/node src/index.js
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

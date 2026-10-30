@@ -1,0 +1,10 @@
+# Copy to /etc/cloudflared/config.yml after creating the tunnel.
+# Replace TUNNEL_ID and HOSTNAME.
+
+tunnel: TUNNEL_ID
+credentials-file: /home/pi/.cloudflared/TUNNEL_ID.json
+
+ingress:
+  - hostname: HOSTNAME
+    service: http://127.0.0.1:3001
+  - service: http_status:404
