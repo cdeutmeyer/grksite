@@ -163,6 +163,7 @@
 			fast = false;
 			armAsked = false;
 			hold = 0;
+			stopAim();
 			if (softTimer) {
 				clearTimeout(softTimer);
 				softTimer = 0;
@@ -218,6 +219,7 @@
 
 		return () => {
 			closed = true;
+			stopAim();
 			if (softTimer) {
 				clearTimeout(softTimer);
 				softTimer = 0;
@@ -362,6 +364,50 @@
 		if (inverted === next) return;
 		inverted = next;
 		queueDrive();
+	}
+
+	const aimHold = { pan: 0, tilt: 0 };
+	let aimTimer = 0;
+
+	function stopAim() {
+		aimHold.pan = 0;
+		aimHold.tilt = 0;
+		if (!aimTimer) return;
+		clearInterval(aimTimer);
+		aimTimer = 0;
+	}
+
+	function pumpAim() {
+		if ((!aimHold.pan && !aimHold.tilt) || !socket?.connected) return;
+		socket.emit('aim', { pan: aimHold.pan, tilt: aimHold.tilt });
+	}
+
+	function holdAim(event, axis, direction) {
+		if (!link || event.button !== 0) return;
+		event.preventDefault();
+		event.currentTarget.setPointerCapture(event.pointerId);
+		aimHold[axis] = direction;
+		pumpAim();
+		if (!aimTimer) aimTimer = setInterval(pumpAim, 50);
+	}
+
+	function releaseAim(axis) {
+		aimHold[axis] = 0;
+		if (aimHold.pan || aimHold.tilt || !aimTimer) return;
+		clearInterval(aimTimer);
+		aimTimer = 0;
+	}
+
+	function homeAim() {
+		if (!socket?.connected) return;
+		stopAim();
+		socket.emit('aim', { home: true });
+	}
+
+	function calibrateAim() {
+		if (!socket?.connected) return;
+		stopAim();
+		socket.emit('aim', { calibrate: true });
 	}
 
 	function sendDrive() {
@@ -761,16 +807,56 @@
 					</div>
 					<div class="ptz">
 						<div class="cam-pad">
-							<button class="pad-btn up" type="button" tabindex="-1" aria-disabled="true" aria-label="Tilt up"><i></i></button>
-							<button class="pad-btn left" type="button" tabindex="-1" aria-disabled="true" aria-label="Pan left"><i></i></button>
-							<button class="pad-btn home" type="button" tabindex="-1" aria-disabled="true" aria-label="Home"><i></i></button>
-							<button class="pad-btn right" type="button" tabindex="-1" aria-disabled="true" aria-label="Pan right"><i></i></button>
-							<button class="pad-btn down" type="button" tabindex="-1" aria-disabled="true" aria-label="Tilt down"><i></i></button>
+							<button
+								class="pad-btn aim up"
+								type="button"
+								aria-label="Tilt up"
+								disabled={!link}
+								onpointerdown={(event) => holdAim(event, 'tilt', 1)}
+								onpointerup={() => releaseAim('tilt')}
+								onpointercancel={() => releaseAim('tilt')}
+								onlostpointercapture={() => releaseAim('tilt')}
+							><i></i></button>
+							<button
+								class="pad-btn aim left"
+								type="button"
+								aria-label="Pan left"
+								disabled={!link}
+								onpointerdown={(event) => holdAim(event, 'pan', -1)}
+								onpointerup={() => releaseAim('pan')}
+								onpointercancel={() => releaseAim('pan')}
+								onlostpointercapture={() => releaseAim('pan')}
+							><i></i></button>
+							<button class="pad-btn aim home" type="button" aria-label="Home" disabled={!link} onclick={homeAim}><i></i></button>
+							<button
+								class="pad-btn aim right"
+								type="button"
+								aria-label="Pan right"
+								disabled={!link}
+								onpointerdown={(event) => holdAim(event, 'pan', 1)}
+								onpointerup={() => releaseAim('pan')}
+								onpointercancel={() => releaseAim('pan')}
+								onlostpointercapture={() => releaseAim('pan')}
+							><i></i></button>
+							<button
+								class="pad-btn aim down"
+								type="button"
+								aria-label="Tilt down"
+								disabled={!link}
+								onpointerdown={(event) => holdAim(event, 'tilt', -1)}
+								onpointerup={() => releaseAim('tilt')}
+								onpointercancel={() => releaseAim('tilt')}
+								onlostpointercapture={() => releaseAim('tilt')}
+							><i></i></button>
 						</div>
-						<div class="zoom-row">
-							<button class="pad-btn zoom" type="button" tabindex="-1" aria-disabled="true" aria-label="Zoom out">−</button>
-							<span class="plate-label">Zoom</span>
-							<button class="pad-btn zoom" type="button" tabindex="-1" aria-disabled="true" aria-label="Zoom in">+</button>
+						<div class="aim-row">
+							<button
+								class="pad-btn aim cal"
+								type="button"
+								aria-label="Calibrate center"
+								disabled={!link}
+								onclick={calibrateAim}
+							>Cal</button>
 						</div>
 					</div>
 				</div>
@@ -851,6 +937,8 @@
 		width: 100%;
 		height: 100%;
 		display: block;
+		/* Mounted upside down, so the sensor image is rotated 180 degrees. */
+		transform: scale(-1, -1);
 		filter: grayscale(1) sepia(0.7) hue-rotate(58deg) saturate(3) contrast(1.05) brightness(1.08);
 	}
 
@@ -1352,13 +1440,34 @@
 		background: #2a2418;
 	}
 
-	.zoom-row {
-		width: calc(36px * 3 + 6px * 2);
-		display: grid;
-		grid-template-columns: 36px 1fr 36px;
-		align-items: center;
-		justify-items: center;
+	.pad-btn.aim {
+		cursor: pointer;
+		touch-action: none;
+	}
+
+	.pad-btn.aim:disabled {
+		cursor: default;
+	}
+
+	.pad-btn.aim:focus-visible {
+		outline: 1px solid #c5c9ce;
+		outline-offset: 3px;
+	}
+
+	.pad-btn.aim:active:not(:disabled) {
+		transform: translateY(1px);
+	}
+
+	.pad-btn.cal {
+		font-size: 11px;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+
+	.aim-row {
+		display: flex;
 		gap: 6px;
+		justify-content: center;
 	}
 
 	.hold-station {

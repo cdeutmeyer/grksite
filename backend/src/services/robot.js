@@ -24,6 +24,23 @@ const SOFT_TRIM_LIMIT = 20;
 const speeds = [0, 0, 0, 0];
 const softTrims = [0, 0, 0, 0];
 
+// SG90 pan and tilt on the next two terminals after the drive wheels.
+// Signs flip a backwards horn. Center is the saved home pulse.
+// Pan has no mechanical stop, so the sweep is limited in software.
+const PAN_CHANNEL = 4;
+const TILT_CHANNEL = 5;
+const PAN_SIGN = -1;
+const TILT_SIGN = -1;
+const AIM_STEP = 2;
+const PAN_LIMIT_DEG = 180;
+// A full turn on this pan servo is the usual 500–2500 µs map.
+const PAN_FULL_TURN_US = 2000;
+const PAN_US_PER_DEG = PAN_FULL_TURN_US / 360;
+const PAN_MIN_US = 500;
+const PAN_MAX_US = 2500;
+let aim = { pan: 0, tilt: 0 };
+let aimCenter = { pan: STOP_US, tilt: STOP_US };
+
 db.exec(`
 	CREATE TABLE IF NOT EXISTS robot_soft_trim (
 		channel INTEGER PRIMARY KEY,
@@ -38,12 +55,41 @@ const upsertSoftTrim = db.prepare(`
 	ON CONFLICT(channel) DO UPDATE SET value = excluded.value
 `);
 
+db.exec(`
+	CREATE TABLE IF NOT EXISTS robot_aim_center (
+		axis TEXT PRIMARY KEY,
+		value INTEGER NOT NULL
+	) STRICT;
+`);
+
+const listAimCenter = db.prepare('SELECT axis, value FROM robot_aim_center');
+const upsertAimCenter = db.prepare(`
+	INSERT INTO robot_aim_center (axis, value)
+	VALUES (?, ?)
+	ON CONFLICT(axis) DO UPDATE SET value = excluded.value
+`);
+
+db.exec(`
+	CREATE TABLE IF NOT EXISTS robot_aim_pose (
+		axis TEXT PRIMARY KEY,
+		value INTEGER NOT NULL
+	) STRICT;
+`);
+
+const listAimPose = db.prepare('SELECT axis, value FROM robot_aim_pose');
+const upsertAimPose = db.prepare(`
+	INSERT INTO robot_aim_pose (axis, value)
+	VALUES (?, ?)
+	ON CONFLICT(axis) DO UPDATE SET value = excluded.value
+`);
+
 let servoChain = Promise.resolve();
 const pendingTicks = new Map();
 let servoWriting = false;
 let drainDone = Promise.resolve();
 let driver = null;
 let driverReady = null;
+let aimRestored = false;
 
 const clients = new Set();
 
@@ -52,12 +98,79 @@ const MAX_US = 2000;
 // Same distance either side of rest, so a slider percent is the same speed
 // on either wheel. With a 1500 µs rest this is 500 µs, out to 1000 and 2000.
 const FULL_US = Math.min(MAX_US - STOP_US, STOP_US - MIN_US);
+// SG90 travel is wider than the wheel window. 500–2400 µs is the full sweep.
+const AIM_MIN_US = 500;
+const AIM_MAX_US = 2400;
 
 export function pulseUsForSpeed(channel, speed, trim = 0) {
 	const forward = Math.max(-100, Math.min(100, speed + trim));
 	const commanded = forward * DIRECTION[channel];
 	const pulse = Math.round(STOP_US + (commanded / 100) * FULL_US);
 	return Math.max(MIN_US, Math.min(MAX_US, pulse));
+}
+
+function clampAim(value) {
+	return Math.max(-100, Math.min(100, Math.round(value)));
+}
+
+function clampAimPulse(pulse) {
+	return Math.max(AIM_MIN_US, Math.min(AIM_MAX_US, Math.round(pulse)));
+}
+
+// Tilt still uses the SG90 window. Position ±100 runs out to either pulse end.
+export function pulseUsForAim(position, centerUs = STOP_US, sign = 1) {
+	const center = clampAimPulse(centerUs);
+	const directed = clampAim(position) * (sign < 0 ? -1 : 1);
+	const span = directed >= 0 ? AIM_MAX_US - center : center - AIM_MIN_US;
+	return Math.round(center + (directed / 100) * span);
+}
+
+// Pan position ±100 is ±180° from the saved center, and it stops there.
+export function panPulseUs(position, centerUs = STOP_US, sign = 1) {
+	const center = Math.round(centerUs);
+	const degrees = (clampAim(position) / 100) * PAN_LIMIT_DEG * (sign < 0 ? -1 : 1);
+	const pulse = Math.round(center + degrees * PAN_US_PER_DEG);
+	return Math.max(PAN_MIN_US, Math.min(PAN_MAX_US, pulse));
+}
+
+export function panPositionForPulse(pulse, centerUs = STOP_US, sign = 1) {
+	const degrees = (Math.round(pulse) - Math.round(centerUs)) / PAN_US_PER_DEG;
+	const position = ((degrees * (sign < 0 ? -1 : 1)) / PAN_LIMIT_DEG) * 100;
+	return clampAim(position);
+}
+
+// The pose on the wire becomes the new zero. Home and a fresh sweep start there.
+export function nextAimCenter(centerUs, position, sign = { pan: 1, tilt: 1 }) {
+	return {
+		pan: panPulseUs(position.pan, centerUs.pan, sign.pan),
+		tilt: pulseUsForAim(position.tilt, centerUs.tilt, sign.tilt)
+	};
+}
+
+function parseAimDir(value) {
+	if (value == null) return 0;
+	const dir = Number(value);
+	if (dir !== -1 && dir !== 0 && dir !== 1) return null;
+	return dir;
+}
+
+// Each message steps a few percent. Home is a slow return, not a jump.
+export function stepTowardZero(value, step = AIM_STEP) {
+	const current = clampAim(value);
+	if (current > 0) return Math.max(0, current - step);
+	if (current < 0) return Math.min(0, current + step);
+	return 0;
+}
+
+export function nextAim(current, msg, step = AIM_STEP) {
+	const panDir = parseAimDir(msg?.pan);
+	const tiltDir = parseAimDir(msg?.tilt);
+	if (panDir == null || tiltDir == null) return null;
+	if (panDir === 0 && tiltDir === 0) return null;
+	return {
+		pan: Math.max(-100, Math.min(100, current.pan + panDir * step)),
+		tilt: Math.max(-100, Math.min(100, current.tilt + tiltDir * step))
+	};
 }
 
 // X-pattern mecanum. forward +1 is forward, strafe +1 is right, rotate +1 is clockwise.
@@ -158,6 +271,11 @@ function startDriver() {
 		}
 		throw err;
 	});
+	driverReady.then(() => {
+		if (aimRestored) return;
+		aimRestored = true;
+		settleAim();
+	}).catch(() => {});
 	return driverReady;
 }
 
@@ -211,6 +329,58 @@ function commandSpeeds(values) {
 	}
 }
 
+function commandAim(next, force = false) {
+	const panPulse = panPulseUs(next.pan, aimCenter.pan, PAN_SIGN);
+	const pan = panPositionForPulse(panPulse, aimCenter.pan, PAN_SIGN);
+	const tilt = clampAim(next.tilt);
+	const changed = pan !== aim.pan || tilt !== aim.tilt;
+	if (force || pan !== aim.pan) {
+		aim.pan = pan;
+		pendingTicks.set(PAN_CHANNEL, ticksForPulse(panPulse));
+	}
+	if (force || tilt !== aim.tilt) {
+		aim.tilt = tilt;
+		pendingTicks.set(TILT_CHANNEL, ticksForPulse(pulseUsForAim(aim.tilt, aimCenter.tilt, TILT_SIGN)));
+	}
+	if (changed) rememberPose();
+	if ((force || changed) && !servoWriting && pendingTicks.size) {
+		servoWriting = true;
+		drainDone = drainServo();
+	}
+}
+
+let aimReturn = null;
+
+function stopAimReturn() {
+	if (!aimReturn) return;
+	clearInterval(aimReturn);
+	aimReturn = null;
+}
+
+function aimReturnTick() {
+	commandAim({
+		pan: stepTowardZero(aim.pan),
+		tilt: stepTowardZero(aim.tilt)
+	});
+	if (aim.pan !== 0 || aim.tilt !== 0) return;
+	stopAimReturn();
+	flushPose();
+}
+
+// Creep back to the calibrated center at the same rate as holding a button.
+function startAimReturn() {
+	if (aimReturn) return;
+	if (aim.pan === 0 && aim.tilt === 0) {
+		commandAim({ pan: 0, tilt: 0 }, true);
+		flushPose();
+		return;
+	}
+	aimReturnTick();
+	if (aim.pan === 0 && aim.tilt === 0) return;
+	aimReturn = setInterval(aimReturnTick, 50);
+	aimReturn.unref();
+}
+
 function wheelState(channel) {
 	return {
 		channel,
@@ -222,7 +392,9 @@ function wheelState(channel) {
 function servoState() {
 	return {
 		wheels: speeds.map((_, channel) => wheelState(channel)),
-		softTrim: [...softTrims]
+		softTrim: [...softTrims],
+		aim: { pan: aim.pan, tilt: aim.tilt },
+		aimCenter: { pan: aimCenter.pan, tilt: aimCenter.tilt }
 	};
 }
 
@@ -253,6 +425,71 @@ function loadSoftTrims() {
 }
 
 loadSoftTrims();
+
+function loadAimCenter() {
+	for (const row of listAimCenter.all()) {
+		if (row.axis !== 'pan' && row.axis !== 'tilt') continue;
+		const value = Number(row.value);
+		if (!Number.isInteger(value)) continue;
+		if (value >= AIM_MIN_US && value <= AIM_MAX_US) {
+			aimCenter[row.axis] = value;
+			continue;
+		}
+		// Older saves were a percent of the 1000–2000 µs wheel window.
+		if (value < -100 || value > 100) continue;
+		aimCenter[row.axis] = Math.round(STOP_US + (value / 100) * (MAX_US - STOP_US));
+	}
+}
+
+function saveAimCenter(next) {
+	upsertAimCenter.run('pan', next.pan);
+	upsertAimCenter.run('tilt', next.tilt);
+	aimCenter.pan = next.pan;
+	aimCenter.tilt = next.tilt;
+}
+
+loadAimCenter();
+
+const POSE_SAVE_MS = 300;
+let poseTimer = null;
+let poseDirty = false;
+
+function loadAimPose() {
+	for (const row of listAimPose.all()) {
+		if (row.axis !== 'pan' && row.axis !== 'tilt') continue;
+		const value = Number(row.value);
+		if (!Number.isInteger(value) || value < -100 || value > 100) continue;
+		aim[row.axis] = value;
+	}
+}
+
+function flushPose() {
+	if (poseTimer) {
+		clearTimeout(poseTimer);
+		poseTimer = null;
+	}
+	if (!poseDirty) return;
+	poseDirty = false;
+	upsertAimPose.run('pan', clampAim(aim.pan));
+	upsertAimPose.run('tilt', clampAim(aim.tilt));
+}
+
+function rememberPose() {
+	poseDirty = true;
+	if (poseTimer) return;
+	poseTimer = setTimeout(flushPose, POSE_SAVE_MS);
+	poseTimer.unref();
+}
+
+loadAimPose();
+
+function writeSavedAim() {
+	commandAim({ pan: aim.pan, tilt: aim.tilt }, true);
+}
+
+function settleAim() {
+	writeSavedAim();
+}
 
 function setSoftTrims(next) {
 	let changed = false;
@@ -409,6 +646,8 @@ async function idleCutoff() {
 		return;
 	}
 	try {
+		stopAimReturn();
+		flushPose();
 		const state = await writePin(false);
 		relayOn = false;
 		clearIdle();
@@ -425,14 +664,18 @@ async function idleCutoff() {
 async function applyRelay(on) {
 	const state = await writePin(on);
 	relayOn = Boolean(state.on);
-	if (relayOn) touchIdle();
-	else clearIdle();
+	if (relayOn) {
+		touchIdle();
+		settleAim();
+	} else clearIdle();
 	return state;
 }
 
 async function releaseControls() {
 	if (clients.size > 0) return;
 	clearIdle();
+	stopAimReturn();
+	flushPose();
 	await writePin(false);
 	relayOn = false;
 	if (clients.size > 0) return;
@@ -517,6 +760,46 @@ export function attachRobot(io) {
 			if (relayOn) touchIdle();
 			startDriver().catch(() => {
 				socket.emit('problem', { error: 'could not set the servo' });
+			});
+		});
+
+		socket.on('aim', (msg) => {
+			if (msg?.calibrate === true) {
+				stopAimReturn();
+				const nextCenter = nextAimCenter(aimCenter, aim, { pan: PAN_SIGN, tilt: TILT_SIGN });
+				try {
+					saveAimCenter(nextCenter);
+				} catch (err) {
+					console.error(err);
+					socket.emit('problem', { error: 'could not save the camera center' });
+					return;
+				}
+				commandAim({ pan: 0, tilt: 0 }, true);
+				flushPose();
+				if (relayOn) touchIdle();
+				startDriver().catch(() => {
+					socket.emit('problem', { error: 'could not aim the camera' });
+				});
+				return;
+			}
+			if (msg?.home === true) {
+				startAimReturn();
+				if (relayOn) touchIdle();
+				startDriver().catch(() => {
+					socket.emit('problem', { error: 'could not aim the camera' });
+				});
+				return;
+			}
+			const next = nextAim(aim, msg);
+			if (!next) {
+				socket.emit('problem', { error: 'aim pan and tilt must be -1, 0, or 1' });
+				return;
+			}
+			stopAimReturn();
+			commandAim(next);
+			if (relayOn) touchIdle();
+			startDriver().catch(() => {
+				socket.emit('problem', { error: 'could not aim the camera' });
 			});
 		});
 

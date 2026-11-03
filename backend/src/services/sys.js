@@ -103,7 +103,7 @@ async function readWifiSignal() {
 
 // PiSugar S Plus has no fuel gauge. With the auto-startup switch on, GPIO3
 // (SCL) stays low while a charger is connected and high when on battery.
-async function readCharging() {
+export async function readCharging() {
 	try {
 		const first = await readGpioLevel(3);
 		if (first == null) return null;
